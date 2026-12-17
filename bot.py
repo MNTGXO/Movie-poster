@@ -114,12 +114,29 @@ def parse_name(text: str):
     return norm, year
 
 
+def title_variants(*titles) -> set:
+    """'Ramayana: Rise of a Legend' -> {'ramayanariseofalegend', 'ramayana'}"""
+    out = set()
+    for t in titles:
+        if not t:
+            continue
+        full = parse_name(t)[0]
+        if full:
+            out.add(full)
+        head = re.split(r"\s*[:–—]\s*|\s+-\s+", t, maxsplit=1)[0]  # text before the subtitle
+        h = parse_name(head)[0]
+        if len(h) >= 4:
+            out.add(h)
+    return out
+
+
 def best_match(movies: list, norm: str, year):
     best, best_score = None, 0.0
     for m in movies:
         if year and m.get("year") and year != m["year"]:
             continue
-        for key in m.get("keys", []):
+        keys = set(m.get("keys", [])) | title_variants(m["title"]) | set(m.get("aliases", []))
+        for key in keys:
             if not key:
                 continue
             score = 1.0 if key == norm else difflib.SequenceMatcher(None, key, norm).ratio()
@@ -222,7 +239,8 @@ async def start(_, m):
         "/delsource <code>id</code> – remove a source channel\n"
         "/sources – list source channels\n"
         "/movies – list linked movies\n"
-        "/delmovie <code>tmdb_id</code> – unlink a movie\n\n"
+        "/delmovie <code>tmdb_id</code> – unlink a movie\n"
+        "/alias <code>tmdb_id name</code> – extra file name for a movie\n\n"
         "Send files to this chat or post them in a source channel – the bot routes them automatically."
     )
 
@@ -233,7 +251,7 @@ async def my_id(_, m):
         await m.reply(f"Your ID: <code>{m.from_user.id}</code>\nChat ID: <code>{m.chat.id}</code>")
 
 
-ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie"]
+ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias"]
 
 
 @app.on_message(filters.command(ADMIN_CMDS) & ~admin)
@@ -383,7 +401,7 @@ async def channel_input(c, m):
         "_id": r["id"],
         "title": r["title"],
         "year": r["year"],
-        "keys": list({parse_name(r["title"])[0], parse_name(r["original_title"])[0]} - {""}),
+        "keys": list(title_variants(r["title"], r["original_title"])),
         "channel_id": chat.id,
         "invite_link": invite,
         "poster": IMG + r["poster"],
@@ -456,6 +474,17 @@ async def delmovie(c, m):
     await db.movies.delete_one({"_id": doc["_id"]})
     await db.requests.delete_many({"chat_id": doc["channel_id"]})
     await m.reply("🗑 Unlinked.")
+
+
+@app.on_message(filters.command("alias") & admin)
+async def alias_cmd(c, m):
+    if len(m.command) < 3 or not m.command[1].isdigit():
+        return await m.reply("Usage: <code>/alias tmdb_id Ramayana</code> – extra name that files may use")
+    key = parse_name(" ".join(m.command[2:]))[0]
+    if not key:
+        return await m.reply("❌ Invalid name.")
+    res = await db.movies.update_one({"_id": int(m.command[1])}, {"$addToSet": {"aliases": key}})
+    await m.reply(f"✅ Alias <code>{esc(key)}</code> added." if res.matched_count else "Not found.")
 
 
 # ───────────────────────── Join requests ─────────────────────────
