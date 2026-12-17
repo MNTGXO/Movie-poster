@@ -245,7 +245,9 @@ async def start(_, m):
         "/movies – list linked movies\n"
         "/delmovie <code>tmdb_id</code> – unlink a movie\n"
         "/alias <code>tmdb_id name</code> – extra file name for a movie\n"
-        "/approve <code>tmdb_id</code> – approve all pending join requests now\n\n"
+        "/approve <code>tmdb_id</code> – approve pending join requests now\n"
+        "/skip – set words; files containing them are not sent (e.g. <code>[Fn]</code>)\n"
+        "/skips – list skip words, /unskip <code>word|all</code> – remove\n\n"
         "Send files to this chat or post them in a source channel – the bot routes them automatically."
     )
 
@@ -256,7 +258,7 @@ async def my_id(_, m):
         await m.reply(f"Your ID: <code>{m.from_user.id}</code>\nChat ID: <code>{m.chat.id}</code>")
 
 
-ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve"]
+ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve", "skip", "skips", "unskip", "cancel"]
 
 
 @app.on_message(filters.command(ADMIN_CMDS) & ~admin)
@@ -481,6 +483,80 @@ async def delmovie(c, m):
     await m.reply("🗑 Unlinked.")
 
 
+# ───────────────────────── Skip words ─────────────────────────
+def split_words(text: str) -> list[str]:
+    """One word per line or comma separated; spaces inside a word are kept."""
+    return [w.strip().lower() for w in re.split(r"[\n,]+", text or "") if w.strip()]
+
+
+async def get_skips() -> list[str]:
+    doc = await db.settings.find_one({"_id": "skips"})
+    return doc.get("words", []) if doc else []
+
+
+async def add_skips(words: list[str]):
+    await db.settings.update_one({"_id": "skips"}, {"$addToSet": {"words": {"$each": words}}}, upsert=True)
+
+
+async def _awaiting_skip(_, __, m):
+    if not m.from_user or not m.text or m.text.startswith("/"):
+        return False
+    return await db.states.count_documents({"_id": m.from_user.id, "state": "await_skip"}, limit=1) > 0
+
+
+awaiting_skip = filters.create(_awaiting_skip)
+
+
+@app.on_message(filters.command("skip") & admin)
+async def skip_cmd(c, m):
+    parts = (m.text or "").split(None, 1)
+    if len(parts) > 1:  # /skip [Fn], [XYZ]
+        words = split_words(parts[1])
+        await add_skips(words)
+        return await m.reply("⏭ Skipping files containing:\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words))
+    await db.states.replace_one({"_id": m.from_user.id}, {"_id": m.from_user.id, "state": "await_skip"}, upsert=True)
+    await m.reply(
+        "Send the words to skip – one per line or separated by commas (case doesn't matter), e.g.\n"
+        "<code>[Fn]\n[XYZ]</code>\n\nFiles whose name or caption contains any of them won't be sent. /cancel to abort."
+    )
+
+
+@app.on_message(filters.private & admin & awaiting_skip)
+async def skip_words_input(c, m):
+    words = split_words(m.text)
+    await db.states.delete_one({"_id": m.from_user.id})
+    if not words:
+        return await m.reply("❌ No words received.")
+    await add_skips(words)
+    await m.reply("⏭ Skipping files containing:\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words))
+
+
+@app.on_message(filters.command("skips") & admin)
+async def skips_cmd(c, m):
+    words = await get_skips()
+    await m.reply("⏭ <b>Skip words</b>\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words) if words
+                  else "No skip words set. Use /skip")
+
+
+@app.on_message(filters.command("unskip") & admin)
+async def unskip_cmd(c, m):
+    parts = (m.text or "").split(None, 1)
+    if len(parts) < 2:
+        return await m.reply("Usage: <code>/unskip [Fn]</code> or <code>/unskip all</code>")
+    if parts[1].strip().lower() == "all":
+        await db.settings.delete_one({"_id": "skips"})
+        return await m.reply("🗑 All skip words removed.")
+    words = split_words(parts[1])
+    await db.settings.update_one({"_id": "skips"}, {"$pull": {"words": {"$in": words}}})
+    await m.reply("🗑 Removed: " + ", ".join(f"<code>{esc(w)}</code>" for w in words))
+
+
+@app.on_message(filters.command("cancel") & admin)
+async def cancel_cmd(c, m):
+    await db.states.delete_one({"_id": m.from_user.id})
+    await m.reply("Cancelled.")
+
+
 @app.on_message(filters.command("alias") & admin)
 async def alias_cmd(c, m):
     if len(m.command) < 3 or not m.command[1].isdigit():
@@ -660,6 +736,16 @@ async def approve_cmd(c, m):
 async def on_file(c, m):
     media = m.document or m.video
     caption_line = (m.caption or "").strip().split("\n")[0]
+
+    skips = await get_skips()
+    haystack = f"{getattr(media, 'file_name', None) or ''}\n{caption_line}".lower()
+    hit = next((w for w in skips if w in haystack), None)
+    if hit:
+        log.info("skipped (%s): %s", hit, getattr(media, "file_name", ""))
+        if m.chat.type == ChatType.PRIVATE:
+            await m.reply(f"⏭ Skipped – contains <code>{esc(hit)}</code>", quote=True)
+        return
+
     movies = await db.movies.find().to_list(None)
     if not movies:
         return
