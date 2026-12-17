@@ -18,6 +18,9 @@ MONGO_URI = os.environ["MONGO_URI"]
 DB_NAME = os.environ.get("DB_NAME", "moviebot")
 TMDB_API_KEY = os.environ["TMDB_API_KEY"]  # v3 key
 
+# ── Optional: user-account session string (admin of the movie channels) for bulk approving old requests ──
+USER_SESSION = os.environ.get("USER_SESSION") or None
+
 # ── Misc ──
 DEFAULT_QUALITY = os.environ.get("DEFAULT_QUALITY", "HDRip")
 PORT = int(os.environ.get("PORT", 8000))
