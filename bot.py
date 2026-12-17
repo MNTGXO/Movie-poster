@@ -20,7 +20,7 @@ log = logging.getLogger("moviebot")
 
 from config import (  # noqa: E402
     API_ID, API_HASH, BOT_TOKEN, MONGO_URI, DB_NAME, TMDB_API_KEY, ADMINS, POST_CHANNEL,
-    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL,
+    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL, USER_SESSION,
 )
 from config import SOURCE_CHANNELS as ENV_SOURCES  # noqa: E402
 from mediainfo import build_caption  # noqa: E402
@@ -37,6 +37,10 @@ app = Client(
     bot_token=BOT_TOKEN,
     in_memory=True,  # no session file needed on Koyeb's ephemeral disk
     parse_mode=ParseMode.HTML,
+)
+userbot = (
+    Client("userbot", api_id=API_ID, api_hash=API_HASH, session_string=USER_SESSION, in_memory=True, no_updates=True)
+    if USER_SESSION else None
 )
 db = AsyncIOMotorClient(MONGO_URI)[DB_NAME]
 _http: ClientSession | None = None
@@ -506,52 +510,99 @@ def spawn(coro):
     t.add_done_callback(_tasks.discard)
 
 
-async def approve_one(c: Client, chat_id: int, user_id: int) -> bool:
+GONE = {"USER_ALREADY_PARTICIPANT", "HIDE_REQUESTER_MISSING", "USER_CHANNELS_TOO_MUCH",
+        "INPUT_USER_DEACTIVATED", "USER_ID_INVALID"}
+
+
+async def approve_one(c: Client, chat_id: int, user_id: int, access_hash: int | None = None) -> str:
+    """Returns 'ok', 'gone' (nothing left to approve) or 'fail' (try again later)."""
     for _ in range(3):
         try:
-            await c.approve_chat_join_request(chat_id, user_id)
-            return True
+            if access_hash:  # saved hash → works even after a restart / empty peer cache
+                await c.invoke(raw.functions.messages.HideChatJoinRequest(
+                    peer=await c.resolve_peer(chat_id),
+                    user_id=raw.types.InputUser(user_id=user_id, access_hash=access_hash),
+                    approved=True))
+            else:
+                await c.approve_chat_join_request(chat_id, user_id)
+            return "ok"
         except FloodWait as e:
             await asyncio.sleep(e.value + 1)
-        except Exception as e:  # already a member, request withdrawn, etc.
+        except Exception as e:
+            if getattr(e, "ID", "") in GONE:
+                return "gone"
             log.info("approve %s in %s failed: %s", user_id, chat_id, e)
-            return False
-    return False
+            return "fail"
+    return "fail"
 
 
-async def pending_count(c: Client, chat_id: int) -> int:
-    r = await c.invoke(raw.functions.messages.GetChatInviteImporters(
-        peer=await c.resolve_peer(chat_id), offset_date=0, offset_user=raw.types.InputUserEmpty(),
+async def approve_saved(c: Client, chat_id: int) -> tuple[int, int]:
+    ok = fail = 0
+    async for r in db.requests.find({"chat_id": chat_id}):
+        res = await approve_one(c, chat_id, r["user_id"], r.get("access_hash"))
+        if res == "ok":
+            ok += 1
+        elif res == "fail":
+            fail += 1
+        if res != "fail":  # failed ones stay saved so /approve can retry them
+            await db.requests.delete_one({"_id": r["_id"]})
+        await asyncio.sleep(0.1)
+    return ok, fail
+
+
+# Bots are NOT allowed to bulk-approve or list pending requests (Telegram: "only users can use this method").
+# With the optional USER_SESSION (an admin account of the channel) the backlog can be approved automatically.
+async def pending_count(chat_id: int) -> int:
+    r = await userbot.invoke(raw.functions.messages.GetChatInviteImporters(
+        peer=await userbot.resolve_peer(chat_id), offset_date=0, offset_user=raw.types.InputUserEmpty(),
         limit=1, requested=True, q=""))
     return r.count
 
 
-async def approve_all(c: Client, chat_id: int) -> int:
-    """Approve ALL pending join requests with Telegram's bulk call.
-    Works after restarts because it needs no per-user access hashes. Returns approved count (-1 = unknown)."""
-    peer = await c.resolve_peer(chat_id)
+async def approve_all(chat_id: int) -> int:
+    """>=0 approved count, -1 count unknown, -2 no USER_SESSION configured, -3 failed."""
+    if not userbot:
+        return -2
     try:
-        start = await pending_count(c, chat_id)
-    except Exception:
-        start = -1
-    left = start
-    for _ in range(60):  # Telegram may approve in batches – repeat until none are left
+        peer = await userbot.resolve_peer(chat_id)
         try:
-            await c.invoke(raw.functions.messages.HideAllChatJoinRequests(peer=peer, approved=True))
-        except FloodWait as e:
-            await asyncio.sleep(e.value + 1)
-            continue
-        except Exception as e:
-            log.warning("bulk approve failed in %s: %s", chat_id, e)
-            break
-        await asyncio.sleep(1)
-        try:
-            left = await pending_count(c, chat_id)
+            start = await pending_count(chat_id)
         except Exception:
-            break
-        if left == 0:
-            break
-    return start - left if start >= 0 and left >= 0 else -1
+            start = -1
+        left = start
+        for _ in range(60):  # repeat until nothing is pending
+            try:
+                await userbot.invoke(raw.functions.messages.HideAllChatJoinRequests(peer=peer, approved=True))
+            except FloodWait as e:
+                await asyncio.sleep(e.value + 1)
+                continue
+            await asyncio.sleep(1)
+            try:
+                left = await pending_count(chat_id)
+            except Exception:
+                break
+            if left == 0:
+                break
+        return start - left if start >= 0 and left >= 0 else -1
+    except Exception as e:
+        log.warning("user-session bulk approve failed in %s: %s", chat_id, e)
+        return -3
+
+
+async def approve_everything(c: Client, chat_id: int) -> str:
+    ok, fail = await approve_saved(c, chat_id)
+    bulk = await approve_all(chat_id)
+    lines = [f"✅ Approved {ok} saved requests" + (f" ({fail} failed – kept, retry with /approve)" if fail else "")]
+    if bulk >= 0:
+        lines.append(f"✅ Bulk-approved {bulk} older requests (user session)")
+    elif bulk == -1:
+        lines.append("✅ Bulk approve ran (count unknown)")
+    elif bulk == -3:
+        lines.append("⚠️ User-session bulk approve failed – see logs")
+    else:
+        lines.append("ℹ️ Requests made before the bot saved them can't be approved by a bot. "
+                     "Open the channel → Join requests → Add all, or set USER_SESSION to automate.")
+    return "\n".join(lines)
 
 
 @app.on_chat_join_request()
@@ -559,22 +610,24 @@ async def on_join_request(c, req):
     movie = await db.movies.find_one({"channel_id": req.chat.id})
     if not movie:
         return
+    uid = req.from_user.id
     if movie.get("live"):
-        await approve_one(c, req.chat.id, req.from_user.id)  # movie already has files → accept instantly
-        return
+        if await approve_one(c, req.chat.id, uid) != "fail":  # movie already has files → accept instantly
+            return
+    try:
+        access_hash = (await c.resolve_peer(uid)).access_hash  # saved so approval survives restarts
+    except Exception:
+        access_hash = None
     await db.requests.update_one(
-        {"chat_id": req.chat.id, "user_id": req.from_user.id},
-        {"$set": {"date": req.date}},
+        {"chat_id": req.chat.id, "user_id": uid},
+        {"$set": {"date": req.date, "access_hash": access_hash}},
         upsert=True,
     )
 
 
 async def go_live(c: Client, movie: dict):
     """First matching file delivered: approve every pending request, then publish the post."""
-    chat_id = movie["channel_id"]
-    approved = await approve_all(c, chat_id)
-    await db.requests.delete_many({"chat_id": chat_id})
-
+    summary = await approve_everything(c, movie["channel_id"])
     posted = False
     if POST_CHANNEL:
         try:
@@ -583,26 +636,23 @@ async def go_live(c: Client, movie: dict):
             posted = True
         except Exception as e:
             log.error("post to POST_CHANNEL failed: %s", e)
-    log.info("%s is live: approved=%s, posted=%s", movie["title"], approved, posted)
+    log.info("%s is live, posted=%s", movie["title"], posted)
     await notify_admins(
         c,
-        f"🟢 <b>{esc(movie['title'])}</b> is live\n"
-        + (f"✅ Approved {approved} pending requests" if approved >= 0 else "✅ Pending requests approved")
-        + f"\n{'📣 Posted to post channel' if posted else '⚠️ Not posted (POST_CHANNEL unset or failed)'}",
+        f"🟢 <b>{esc(movie['title'])}</b> is live\n{summary}\n"
+        f"{'📣 Posted to post channel' if posted else '⚠️ Not posted (POST_CHANNEL unset or failed)'}",
     )
 
 
 @app.on_message(filters.command("approve") & admin)
 async def approve_cmd(c, m):
     if len(m.command) < 2 or not m.command[1].isdigit():
-        return await m.reply("Usage: <code>/approve tmdb_id</code> – approve all pending join requests of that movie channel")
+        return await m.reply("Usage: <code>/approve tmdb_id</code> – approve pending join requests of that movie channel")
     movie = await db.movies.find_one({"_id": int(m.command[1])})
     if not movie:
         return await m.reply("Not found.")
     wait = await m.reply("⏳ Approving…")
-    n = await approve_all(c, movie["channel_id"])
-    await db.requests.delete_many({"chat_id": movie["channel_id"]})
-    await wait.edit_text(f"✅ Approved {n} requests." if n >= 0 else "✅ Done (count unknown).")
+    await wait.edit_text(await approve_everything(c, movie["channel_id"]))
 
 
 # ───────────────────────── File routing ─────────────────────────
@@ -683,7 +733,12 @@ async def main():
         log.info("Admins: %s", ADMINS)
     await app.start()
     log.info("Bot started as @%s", (await app.get_me()).username)
+    if userbot:
+        await userbot.start()
+        log.info("User session started – bulk approve enabled")
     await idle()
+    if userbot:
+        await userbot.stop()
     await app.stop()
     if _http:
         await _http.close()
