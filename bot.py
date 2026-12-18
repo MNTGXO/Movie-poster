@@ -247,7 +247,8 @@ async def start(_, m):
         "/alias <code>tmdb_id name</code> – extra file name for a movie\n"
         "/approve <code>tmdb_id</code> – approve pending join requests now\n"
         "/skip – set words; files containing them are not sent (e.g. <code>[Fn]</code>)\n"
-        "/skips – list skip words, /unskip <code>word|all</code> – remove\n\n"
+        "/skips – list skip words, /unskip <code>word|all</code> – remove\n"
+        "/allow – words that are never skipped (e.g. <code>mntgx</code>), /allows, /unallow\n\n"
         "Send files to this chat or post them in a source channel – the bot routes them automatically."
     )
 
@@ -258,7 +259,7 @@ async def my_id(_, m):
         await m.reply(f"Your ID: <code>{m.from_user.id}</code>\nChat ID: <code>{m.chat.id}</code>")
 
 
-ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve", "skip", "skips", "unskip", "cancel"]
+ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve", "skip", "skips", "unskip", "allow", "allows", "unallow", "cancel"]
 
 
 @app.on_message(filters.command(ADMIN_CMDS) & ~admin)
@@ -501,7 +502,7 @@ async def add_skips(words: list[str]):
 async def _awaiting_skip(_, __, m):
     if not m.from_user or not m.text or m.text.startswith("/"):
         return False
-    return await db.states.count_documents({"_id": m.from_user.id, "state": "await_skip"}, limit=1) > 0
+    return await db.states.count_documents({"_id": m.from_user.id, "state": {"$in": ["await_skip", "await_allow"]}}, limit=1) > 0
 
 
 awaiting_skip = filters.create(_awaiting_skip)
@@ -521,14 +522,62 @@ async def skip_cmd(c, m):
     )
 
 
+async def get_allows() -> list[str]:
+    doc = await db.settings.find_one({"_id": "allows"})
+    return doc.get("words", []) if doc else []
+
+
+async def add_allows(words: list[str]):
+    await db.settings.update_one({"_id": "allows"}, {"$addToSet": {"words": {"$each": words}}}, upsert=True)
+
+
 @app.on_message(filters.private & admin & awaiting_skip)
 async def skip_words_input(c, m):
     words = split_words(m.text)
-    await db.states.delete_one({"_id": m.from_user.id})
+    st = await db.states.find_one_and_delete({"_id": m.from_user.id})
     if not words:
         return await m.reply("❌ No words received.")
-    await add_skips(words)
-    await m.reply("⏭ Skipping files containing:\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words))
+    lines = "\n".join(f"• <code>{esc(w)}</code>" for w in words)
+    if st and st.get("state") == "await_allow":
+        await add_allows(words)
+        await m.reply("✅ Files containing these are always sent, even if a skip word matches:\n" + lines)
+    else:
+        await add_skips(words)
+        await m.reply("⏭ Skipping files containing:\n" + lines)
+
+
+@app.on_message(filters.command("allow") & admin)
+async def allow_cmd(c, m):
+    parts = (m.text or "").split(None, 1)
+    if len(parts) > 1:  # /allow mntgx
+        words = split_words(parts[1])
+        await add_allows(words)
+        return await m.reply("✅ Always sent (even if a skip word matches):\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words))
+    await db.states.replace_one({"_id": m.from_user.id}, {"_id": m.from_user.id, "state": "await_allow"}, upsert=True)
+    await m.reply(
+        "Send the words that must <b>never</b> be skipped – one per line or comma separated, e.g.\n"
+        "<code>mntgx</code>\n\nA file containing any of them is sent even if it also matches a skip word. /cancel to abort."
+    )
+
+
+@app.on_message(filters.command("allows") & admin)
+async def allows_cmd(c, m):
+    words = await get_allows()
+    await m.reply("✅ <b>Allow words</b>\n" + "\n".join(f"• <code>{esc(w)}</code>" for w in words) if words
+                  else "No allow words set. Use /allow")
+
+
+@app.on_message(filters.command("unallow") & admin)
+async def unallow_cmd(c, m):
+    parts = (m.text or "").split(None, 1)
+    if len(parts) < 2:
+        return await m.reply("Usage: <code>/unallow mntgx</code> or <code>/unallow all</code>")
+    if parts[1].strip().lower() == "all":
+        await db.settings.delete_one({"_id": "allows"})
+        return await m.reply("🗑 All allow words removed.")
+    words = split_words(parts[1])
+    await db.settings.update_one({"_id": "allows"}, {"$pull": {"words": {"$in": words}}})
+    await m.reply("🗑 Removed: " + ", ".join(f"<code>{esc(w)}</code>" for w in words))
 
 
 @app.on_message(filters.command("skips") & admin)
@@ -740,6 +789,8 @@ async def on_file(c, m):
     skips = await get_skips()
     haystack = f"{getattr(media, 'file_name', None) or ''}\n{caption_line}".lower()
     hit = next((w for w in skips if w in haystack), None)
+    if hit and any(a in haystack for a in await get_allows()):
+        hit = None  # an allow word (e.g. mntgx) exempts the file from skipping
     if hit:
         log.info("skipped (%s): %s", hit, getattr(media, "file_name", ""))
         if m.chat.type == ChatType.PRIVATE:
