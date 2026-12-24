@@ -684,20 +684,48 @@ async def approve_one(c: Client, chat_id: int, user_id: int, access_hash: int | 
         except Exception as e:
             if getattr(e, "ID", "") in GONE:
                 return "gone"
-            log.info("approve %s in %s failed: %s", user_id, chat_id, e)
+            (log.debug if getattr(e, "ID", "") == "PEER_ID_INVALID" else log.info)(
+                "approve %s in %s failed: %s", user_id, chat_id, e)
             return "fail"
     return "fail"
 
 
-async def approve_saved(c: Client, chat_id: int) -> tuple[int, int]:
+async def approve_botapi(chat_id: int, user_id: int) -> str:
+    """Bot API approveChatJoinRequest (plain HTTP). Telegram's Bot API resolves the user by id itself, so it can
+    work for requesters this MTProto session never saw (no access hash needed)."""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/approveChatJoinRequest"
+    for _ in range(5):
+        await limiter.wait()
+        try:
+            async with http().post(url, json={"chat_id": chat_id, "user_id": user_id}) as r:
+                data = await r.json()
+        except Exception as e:
+            log.info("botapi approve %s failed: %s", user_id, e)
+            return "fail"
+        if data.get("ok"):
+            limiter.ok()
+            return "ok"
+        desc = str(data.get("description", ""))
+        if data.get("error_code") == 429:
+            limiter.slow_down(float(data.get("parameters", {}).get("retry_after", 1)) + 1)
+            log.warning("Bot API 429 – pausing, rate now %.1f/s", limiter.rate)
+            continue
+        if any(x in desc for x in GONE):
+            return "gone"
+        log.debug("botapi approve %s in %s failed: %s", user_id, chat_id, desc)
+        return "fail"
+    return "fail"
+
+
+async def approve_saved(c: Client, chat_id: int) -> tuple[int, int, int]:
     """Approve all saved requests of a channel with a worker pool (concurrent, rate-limited, batched DB cleanup)."""
     recs = await db.requests.find({"chat_id": chat_id}).to_list(None)
     if not recs:
-        return 0, 0
+        return 0, 0, 0
     queue: asyncio.Queue = asyncio.Queue()
     for r in recs:
         queue.put_nowait(r)
-    counts = {"ok": 0, "fail": 0}
+    counts = {"ok": 0, "fail": 0, "legacy": 0}
     done: list = []
 
     async def flush():
@@ -712,9 +740,16 @@ async def approve_saved(c: Client, chat_id: int) -> tuple[int, int]:
                 r = queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            res = await approve_one(c, chat_id, r["user_id"], r.get("access_hash"))
+            if r.get("access_hash"):
+                res = await approve_one(c, chat_id, r["user_id"], r["access_hash"])
+            else:  # saved by an old version without access hash → try the Bot API route
+                res = await approve_botapi(chat_id, r["user_id"])
+                if res == "fail":
+                    res = "legacy"
             if res == "ok":
                 counts["ok"] += 1
+            elif res == "legacy":
+                counts["legacy"] += 1
             elif res == "fail":
                 counts["fail"] += 1
             if res != "fail":  # failed ones stay saved so /approve can retry them
@@ -726,8 +761,9 @@ async def approve_saved(c: Client, chat_id: int) -> tuple[int, int]:
         await asyncio.gather(*(worker() for _ in range(APPROVE_WORKERS)))
     finally:
         await flush()  # also runs when cancelled on shutdown, so finished approvals are never repeated
-    log.info("approved %d/%d saved requests in %s (%d failed)", counts["ok"], len(recs), chat_id, counts["fail"])
-    return counts["ok"], counts["fail"]
+    log.info("approved %d/%d saved requests in %s (%d failed, %d legacy)",
+             counts["ok"], len(recs), chat_id, counts["fail"], counts["legacy"])
+    return counts["ok"], counts["fail"], counts["legacy"]
 
 
 async def resume_pending(c: Client):
@@ -739,12 +775,11 @@ async def resume_pending(c: Client):
 
 
 async def approve_everything(c: Client, chat_id: int) -> str:
-    ok, fail = await approve_saved(c, chat_id)
-    return (
-        f"✅ Approved {ok} saved requests" + (f" ({fail} failed – kept, retry with /approve)" if fail else "")
-        + "\nℹ️ Requests made before the bot saved them can't be approved by a bot – "
-          "open the channel → Join requests → Add all."
-    )
+    ok, fail, legacy = await approve_saved(c, chat_id)
+    msg = f"✅ Approved {ok} saved requests" + (f" ({fail} failed – kept, retry with /approve)" if fail else "")
+    if legacy:
+        msg += f"\n⚠️ {legacy} older requests (saved without access info) were rejected by Telegram – approve them via Join requests → Add all"
+    return msg + "\nℹ️ Requests the bot never saved: open the channel → Join requests → Add all."
 
 
 @app.on_chat_join_request()
