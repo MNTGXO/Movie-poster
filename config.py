@@ -18,12 +18,13 @@ MONGO_URI = os.environ["MONGO_URI"]
 DB_NAME = os.environ.get("DB_NAME", "moviebot")
 TMDB_API_KEY = os.environ["TMDB_API_KEY"]  # v3 key
 
-# ── Optional: user-account session string (admin of the movie channels) for bulk approving old requests ──
-USER_SESSION = os.environ.get("USER_SESSION") or None
-
 # ── Misc ──
 DEFAULT_QUALITY = os.environ.get("DEFAULT_QUALITY", "HDRip")
 PORT = int(os.environ.get("PORT", 8000))
+# join-request approvals: start rate/s, max rate/s (adapts: climbs while OK, halves on FloodWait), parallel workers
+APPROVE_RATE = float(os.environ.get("APPROVE_RATE", 50))
+APPROVE_MAX_RATE = float(os.environ.get("APPROVE_MAX_RATE", 200))
+APPROVE_WORKERS = int(os.environ.get("APPROVE_WORKERS", 50))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 
 # ── Auto caption (MediaInfo) ──
