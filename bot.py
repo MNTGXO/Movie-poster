@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 
 from aiohttp import ClientSession, web
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -20,7 +21,7 @@ log = logging.getLogger("moviebot")
 
 from config import (  # noqa: E402
     API_ID, API_HASH, BOT_TOKEN, MONGO_URI, DB_NAME, TMDB_API_KEY, ADMINS, POST_CHANNEL,
-    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL, USER_SESSION,
+    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL, APPROVE_RATE, APPROVE_MAX_RATE, APPROVE_WORKERS,
 )
 from config import SOURCE_CHANNELS as ENV_SOURCES  # noqa: E402
 from mediainfo import build_caption  # noqa: E402
@@ -37,10 +38,6 @@ app = Client(
     bot_token=BOT_TOKEN,
     in_memory=True,  # no session file needed on Koyeb's ephemeral disk
     parse_mode=ParseMode.HTML,
-)
-userbot = (
-    Client("userbot", api_id=API_ID, api_hash=API_HASH, session_string=USER_SESSION, in_memory=True, no_updates=True)
-    if USER_SESSION else None
 )
 db = AsyncIOMotorClient(MONGO_URI)[DB_NAME]
 _http: ClientSession | None = None
@@ -635,24 +632,55 @@ def spawn(coro):
     t.add_done_callback(_tasks.discard)
 
 
+class Limiter:
+    """Shared adaptive limiter (AIMD). Telegram's flood limits can't be switched off, so instead of a fixed cap
+    the rate starts high and keeps climbing while calls succeed; any FloodWait pauses everyone for the wait
+    time and halves the rate."""
+
+    def __init__(self, rate: float, max_rate: float):
+        self.rate, self.max_rate = rate, max(rate, max_rate)
+        self.next = 0.0
+        self.lock = asyncio.Lock()
+
+    async def wait(self):
+        async with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next)
+            self.next = t + 1 / self.rate
+        if t > now:
+            await asyncio.sleep(t - now)
+
+    def slow_down(self, secs: float):
+        self.next = max(self.next, time.monotonic() + secs)
+        self.rate = max(2.0, self.rate * 0.5)
+
+    def ok(self):
+        self.rate = min(self.max_rate, self.rate + 0.2)  # ramps up ~+10/s every second at full speed
+
+
+limiter = Limiter(APPROVE_RATE, APPROVE_MAX_RATE)
+
 GONE = {"USER_ALREADY_PARTICIPANT", "HIDE_REQUESTER_MISSING", "USER_CHANNELS_TOO_MUCH",
         "INPUT_USER_DEACTIVATED", "USER_ID_INVALID"}
 
 
 async def approve_one(c: Client, chat_id: int, user_id: int, access_hash: int | None = None) -> str:
     """Returns 'ok', 'gone' (nothing left to approve) or 'fail' (try again later)."""
-    for _ in range(3):
+    for _ in range(5):
+        await limiter.wait()
         try:
             if access_hash:  # saved hash → works even after a restart / empty peer cache
                 await c.invoke(raw.functions.messages.HideChatJoinRequest(
                     peer=await c.resolve_peer(chat_id),
                     user_id=raw.types.InputUser(user_id=user_id, access_hash=access_hash),
-                    approved=True))
+                    approved=True), sleep_threshold=0)  # raise FloodWait to us so ALL workers pause together
             else:
                 await c.approve_chat_join_request(chat_id, user_id)
+            limiter.ok()
             return "ok"
         except FloodWait as e:
-            await asyncio.sleep(e.value + 1)
+            limiter.slow_down(e.value + 1)
+            log.warning("FloodWait %ss while approving – pausing, rate now %.1f/s", e.value, limiter.rate)
         except Exception as e:
             if getattr(e, "ID", "") in GONE:
                 return "gone"
@@ -662,72 +690,61 @@ async def approve_one(c: Client, chat_id: int, user_id: int, access_hash: int | 
 
 
 async def approve_saved(c: Client, chat_id: int) -> tuple[int, int]:
-    ok = fail = 0
-    async for r in db.requests.find({"chat_id": chat_id}):
-        res = await approve_one(c, chat_id, r["user_id"], r.get("access_hash"))
-        if res == "ok":
-            ok += 1
-        elif res == "fail":
-            fail += 1
-        if res != "fail":  # failed ones stay saved so /approve can retry them
-            await db.requests.delete_one({"_id": r["_id"]})
-        await asyncio.sleep(0.1)
-    return ok, fail
+    """Approve all saved requests of a channel with a worker pool (concurrent, rate-limited, batched DB cleanup)."""
+    recs = await db.requests.find({"chat_id": chat_id}).to_list(None)
+    if not recs:
+        return 0, 0
+    queue: asyncio.Queue = asyncio.Queue()
+    for r in recs:
+        queue.put_nowait(r)
+    counts = {"ok": 0, "fail": 0}
+    done: list = []
 
+    async def flush():
+        ids = done[:]
+        done.clear()
+        if ids:
+            await db.requests.delete_many({"_id": {"$in": ids}})
 
-# Bots are NOT allowed to bulk-approve or list pending requests (Telegram: "only users can use this method").
-# With the optional USER_SESSION (an admin account of the channel) the backlog can be approved automatically.
-async def pending_count(chat_id: int) -> int:
-    r = await userbot.invoke(raw.functions.messages.GetChatInviteImporters(
-        peer=await userbot.resolve_peer(chat_id), offset_date=0, offset_user=raw.types.InputUserEmpty(),
-        limit=1, requested=True, q=""))
-    return r.count
+    async def worker():
+        while True:
+            try:
+                r = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            res = await approve_one(c, chat_id, r["user_id"], r.get("access_hash"))
+            if res == "ok":
+                counts["ok"] += 1
+            elif res == "fail":
+                counts["fail"] += 1
+            if res != "fail":  # failed ones stay saved so /approve can retry them
+                done.append(r["_id"])
+                if len(done) >= 50:
+                    await flush()
 
-
-async def approve_all(chat_id: int) -> int:
-    """>=0 approved count, -1 count unknown, -2 no USER_SESSION configured, -3 failed."""
-    if not userbot:
-        return -2
     try:
-        peer = await userbot.resolve_peer(chat_id)
-        try:
-            start = await pending_count(chat_id)
-        except Exception:
-            start = -1
-        left = start
-        for _ in range(60):  # repeat until nothing is pending
-            try:
-                await userbot.invoke(raw.functions.messages.HideAllChatJoinRequests(peer=peer, approved=True))
-            except FloodWait as e:
-                await asyncio.sleep(e.value + 1)
-                continue
-            await asyncio.sleep(1)
-            try:
-                left = await pending_count(chat_id)
-            except Exception:
-                break
-            if left == 0:
-                break
-        return start - left if start >= 0 and left >= 0 else -1
-    except Exception as e:
-        log.warning("user-session bulk approve failed in %s: %s", chat_id, e)
-        return -3
+        await asyncio.gather(*(worker() for _ in range(APPROVE_WORKERS)))
+    finally:
+        await flush()  # also runs when cancelled on shutdown, so finished approvals are never repeated
+    log.info("approved %d/%d saved requests in %s (%d failed)", counts["ok"], len(recs), chat_id, counts["fail"])
+    return counts["ok"], counts["fail"]
+
+
+async def resume_pending(c: Client):
+    """After a restart/redeploy: finish saved requests of movies that are already live."""
+    async for movie in db.movies.find({"live": True}):
+        if await db.requests.count_documents({"chat_id": movie["channel_id"]}, limit=1):
+            log.info("resuming pending approvals for %s", movie["title"])
+            await approve_saved(c, movie["channel_id"])
 
 
 async def approve_everything(c: Client, chat_id: int) -> str:
     ok, fail = await approve_saved(c, chat_id)
-    bulk = await approve_all(chat_id)
-    lines = [f"✅ Approved {ok} saved requests" + (f" ({fail} failed – kept, retry with /approve)" if fail else "")]
-    if bulk >= 0:
-        lines.append(f"✅ Bulk-approved {bulk} older requests (user session)")
-    elif bulk == -1:
-        lines.append("✅ Bulk approve ran (count unknown)")
-    elif bulk == -3:
-        lines.append("⚠️ User-session bulk approve failed – see logs")
-    else:
-        lines.append("ℹ️ Requests made before the bot saved them can't be approved by a bot. "
-                     "Open the channel → Join requests → Add all, or set USER_SESSION to automate.")
-    return "\n".join(lines)
+    return (
+        f"✅ Approved {ok} saved requests" + (f" ({fail} failed – kept, retry with /approve)" if fail else "")
+        + "\nℹ️ Requests made before the bot saved them can't be approved by a bot – "
+          "open the channel → Join requests → Add all."
+    )
 
 
 @app.on_chat_join_request()
@@ -870,12 +887,12 @@ async def main():
         log.info("Admins: %s", ADMINS)
     await app.start()
     log.info("Bot started as @%s", (await app.get_me()).username)
-    if userbot:
-        await userbot.start()
-        log.info("User session started – bulk approve enabled")
+    spawn(resume_pending(app))
     await idle()
-    if userbot:
-        await userbot.stop()
+    tasks = list(_tasks)  # shutdown (e.g. Koyeb redeploy): stop background jobs cleanly, progress is already saved
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     await app.stop()
     if _http:
         await _http.close()
