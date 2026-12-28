@@ -21,7 +21,7 @@ log = logging.getLogger("moviebot")
 
 from config import (  # noqa: E402
     API_ID, API_HASH, BOT_TOKEN, MONGO_URI, DB_NAME, TMDB_API_KEY, ADMINS, POST_CHANNEL,
-    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL, APPROVE_RATE, APPROVE_MAX_RATE, APPROVE_WORKERS,
+    DEFAULT_QUALITY, PORT, AUTO_CAPTION, BUTTONS, LOG_LEVEL, APPROVE_RATE, APPROVE_MAX_RATE, APPROVE_WORKERS, DESC_WAITING, DESC_LIVE,
 )
 from config import SOURCE_CHANNELS as ENV_SOURCES  # noqa: E402
 from mediainfo import build_caption  # noqa: E402
@@ -245,7 +245,8 @@ async def start(_, m):
         "/approve <code>tmdb_id</code> – approve pending join requests now\n"
         "/skip – set words; files containing them are not sent (e.g. <code>[Fn]</code>)\n"
         "/skips – list skip words, /unskip <code>word|all</code> – remove\n"
-        "/allow – words that are never skipped (e.g. <code>mntgx</code>), /allows, /unallow\n\n"
+        "/allow – words that are never skipped (e.g. <code>mntgx</code>), /allows, /unallow\n"
+        "/refreshdesc – re-apply the channel description to all linked channels\n\n"
         "Send files to this chat or post them in a source channel – the bot routes them automatically."
     )
 
@@ -256,7 +257,7 @@ async def my_id(_, m):
         await m.reply(f"Your ID: <code>{m.from_user.id}</code>\nChat ID: <code>{m.chat.id}</code>")
 
 
-ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve", "skip", "skips", "unskip", "allow", "allows", "unallow", "cancel"]
+ADMIN_CMDS = ["link", "addsource", "delsource", "sources", "movies", "delmovie", "alias", "approve", "skip", "skips", "unskip", "allow", "allows", "unallow", "refreshdesc", "cancel"]
 
 
 @app.on_message(filters.command(ADMIN_CMDS) & ~admin)
@@ -417,6 +418,8 @@ async def channel_input(c, m):
     if old and old["_id"] != r["id"]:
         await db.movies.delete_one({"_id": old["_id"]})  # channel re-linked to a different movie
     await db.movies.replace_one({"_id": r["id"]}, movie, upsert=True)
+    if derr := await set_description(c, chat.id, movie["live"]):
+        notes.append(f"⚠️ Description not changed: {esc(derr)}")
     await db.sessions.delete_one({"_id": uid})
 
     try:  # preview for the admin; the public post is sent when the first file arrives
@@ -632,6 +635,22 @@ def spawn(coro):
     t.add_done_callback(_tasks.discard)
 
 
+async def set_description(c: Client, chat_id: int, live: bool):
+    """Sets the channel description (waiting / released text). Returns None on success, else an error text."""
+    text = DESC_LIVE if live else DESC_WAITING
+    for _ in range(3):
+        try:
+            await c.set_chat_description(chat_id, text)
+            return None
+        except FloodWait as e:
+            await asyncio.sleep(e.value + 1)
+        except Exception as e:
+            if "NOT_MODIFIED" in getattr(e, "ID", ""):  # already has this text
+                return None
+            return str(e)
+    return "FloodWait"
+
+
 class Limiter:
     """Shared adaptive limiter (AIMD). Telegram's flood limits can't be switched off, so instead of a fixed cap
     the rate starts high and keeps climbing while calls succeed; any FloodWait pauses everyone for the wait
@@ -804,7 +823,10 @@ async def on_join_request(c, req):
 
 async def go_live(c: Client, movie: dict):
     """First matching file delivered: approve every pending request, then publish the post."""
+    derr = await set_description(c, movie["channel_id"], True)  # tell visitors the movie is out
     summary = await approve_everything(c, movie["channel_id"])
+    if derr:
+        summary += f"\n⚠️ Description not changed: {esc(derr)}"
     posted = False
     if POST_CHANNEL:
         try:
@@ -819,6 +841,20 @@ async def go_live(c: Client, movie: dict):
         f"🟢 <b>{esc(movie['title'])}</b> is live\n{summary}\n"
         f"{'📣 Posted to post channel' if posted else '⚠️ Not posted (POST_CHANNEL unset or failed)'}",
     )
+
+
+@app.on_message(filters.command("refreshdesc") & admin)
+async def refreshdesc_cmd(c, m):
+    """Re-apply the description text to every linked channel (waiting ⏳ / live 🟢)."""
+    wait = await m.reply("⏳ Updating descriptions…")
+    ok = bad = 0
+    async for mv in db.movies.find():
+        if await set_description(c, mv["channel_id"], bool(mv.get("live"))):
+            bad += 1
+        else:
+            ok += 1
+        await asyncio.sleep(1)
+    await wait.edit_text(f"✅ Updated {ok} channel descriptions" + (f"\n⚠️ {bad} failed (check admin rights)" if bad else ""))
 
 
 @app.on_message(filters.command("approve") & admin)
@@ -916,6 +952,9 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
+    for name, text in (("DESC_WAITING", DESC_WAITING), ("DESC_LIVE", DESC_LIVE)):
+        if len(text.encode("utf-16-le")) // 2 > 255:
+            log.warning("%s is longer than Telegram's 255-character limit", name)
     if not ADMINS:
         log.warning("ADMINS is empty – set ADMINS=your_telegram_id or no command will work!")
     else:
