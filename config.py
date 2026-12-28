@@ -46,3 +46,16 @@ BUTTONS = [
      ("📢 OTT Release", "https://t.me/Mn_OTT_Updates/10")],
     [("📺 Our All Channels", "https://t.me/MnMoviesLinks/4")],
 ]
+
+# ── Channel description (about) – Telegram limit is 255 characters ──
+_FOOT = "\n\n⬇️ 𝐂𝐋𝐈𝐂𝐊 𝐑𝐄𝐐𝐔𝐄𝐒𝐓 𝐉𝐎𝐈𝐍 𝐂𝐇𝐀𝐍𝐍𝐄𝐋 ⬇️"
+# before the first file is uploaded
+DESC_WAITING = os.environ.get("DESC_WAITING") or (
+    "മൂവി കിട്ടാൻ താഴെ 𝑹𝑬𝑸𝑼𝑬𝑺𝑻 𝑻𝑶 𝑱𝑶𝑰𝑵 𝑪𝑯𝑨𝑵𝑵𝑬𝑳 ബട്ടൺ ക്ലിക്ക് ചെയ്യുക. "
+    "മൂവി ഇറങ്ങിയാൽ മാത്രമേ റിക്വസ്റ്റ് അക്‌സെപ്റ്റ് ആകൂ. ആയില്ലെങ്കിൽ മൂവി ഇറങ്ങിയിട്ടില്ല എന്നർഥം..!!!" + _FOOT
+)
+# after the movie is uploaded
+DESC_LIVE = os.environ.get("DESC_LIVE") or (
+    "മൂവി കിട്ടാൻ താഴെ കാണുന്ന 𝑹𝑬𝑸𝑼𝑬𝑺𝑻 𝑻𝑶 𝑱𝑶𝑰𝑵 𝑪𝑯𝑨𝑵𝑵𝑬𝑳 എന്ന ബട്ടണിൽ ക്ലിക്ക് ചെയ്യുക. "
+    "മൂവി ഇപ്പോൾ അപ്‌ലോഡ് ചെയ്തിട്ടുണ്ട്..!!!" + _FOOT
+)
